@@ -25,24 +25,37 @@ const ic = name => '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="cur
 const safe = v => String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const letters='ABCD';
 const kStore='immuno-recall-v1';
-let saved={};try{saved=JSON.parse(localStorage.getItem(kStore))||{}}catch{}
+let saved={},savedText=null;
+try{savedText=localStorage.getItem(kStore);saved=JSON.parse(savedText)||{}}catch{}
 const validIds = arr => Array.isArray(arr)?[...new Set(arr.filter(n=>byId.has(n)))]:[];
 let chinese=saved.chinese!==false;
 let guided=saved.guided!==false;
 let weak=new Set(validIds(saved.weak));
 let mastered=new Set(validIds(saved.mastered));
 const validRun=r=>r&&Array.isArray(r.ids)&&r.ids.length&&r.ids.every(n=>byId.has(n))&&r.answers&&typeof r.answers==='object'&&Number.isInteger(r.pos)&&r.pos>=0&&r.pos<r.ids.length;
-// Keep each topic, test length and missed-question round independent.
+// Preserve the original mixed-test keys, including saved exams from earlier versions.
 const drafts=new Map(), reports=new Map();
-const testKey=r=>[r.retry?'retry'+(Number.isSafeInteger(r.round)?r.round:''):'test',r.kind,r.scope||'',r.topic||''].join(':');
+const types=['all','single','multiple'];
+const isMultiple=n=>n>265; // Course ordering: 1–265 single-answer, 266–320 multiple-answer.
+const matchesType=(q,type)=>type==='all'||isMultiple(q.n)===(type==='multiple');
+const typeLabel=type=>type==='single'?L('单选题','Single answer'):type==='multiple'?L('多选题','Multiple answers'):L('全部题型','All types');
+const typeOption=type=>type==='single'?L('只考单选','Single answer'):type==='multiple'?L('只考多选','Multi-select'):typeLabel('all');
+const testHash=type=>type==='all'?'#test':'#test/'+type;
+const linkedType=()=>types.find(type=>testHash(type)===location.hash);
+let testType=linkedType()||'all';
+function testKey(r){
+  const base=[r.retry?'retry'+(Number.isSafeInteger(r.round)?r.round:''):'test',r.kind,r.scope||'',r.topic||''].join(':');
+  return !r.type||r.type==='all'?base:base+':'+r.type;
+}
 const topicNames=Object.keys(topics);
-const poolFor=t=>t?bank.filter(q=>q.topic===t):bank;
-const normalPool=t=>poolFor(t).filter(q=>!q.issue);
+const poolFor=(t,type)=>bank.filter(q=>(!t||q.topic===t)&&matchesType(q,type));
+const normalPool=(t,type)=>poolFor(t,type).filter(q=>!q.issue);
 const quickLimit=20;
 function restoreTests(items,store){
   for(const item of items){
     if(!validRun(item))continue;
-    const r={...item};
+    const r={...item,type:item.type??'all'};
+    if(!types.includes(r.type)||r.ids.some(n=>!matchesType(byId.get(n),r.type)))continue;
     if(r.topic&&!topicNames.includes(r.topic))continue;
     if(r.kind==='mixed')r.kind='quick'; // The original cross-topic test.
     if(r.kind==='retry'){r.kind='selection';r.retry=true}
@@ -51,8 +64,12 @@ function restoreTests(items,store){
     store.set(testKey(r),r);
   }
 }
-restoreTests([...(Array.isArray(saved.drafts)?saved.drafts:[]),saved.run],drafts);
-restoreTests([...(Array.isArray(saved.reports)?saved.reports:[]),saved.last],reports);
+function loadTests(data){
+  drafts.clear();reports.clear();
+  restoreTests([...(Array.isArray(data.drafts)?data.drafts:[]),data.run],drafts);
+  restoreTests([...(Array.isArray(data.reports)?data.reports:[]),data.last],reports);
+}
+loadTests(saved);
 let run=null,last=null;
 let page='study',scope='all',topic='',query='',filterOpen=false,listPage=0,revealed=false,picked='',flashStatus='',shareText='';
 let current=byId.has(saved.current)?saved.current:1;
@@ -66,13 +83,31 @@ const label={
   all:()=>L('全部题目','All questions'),normal:()=>L('常规题','Standard'),flagged:()=>L('存疑题','Flagged'),
   weak:()=>L('待巩固','To review'),mastered:()=>L('已掌握','Mastered')
 };
+// A separately opened single- or multi-answer link can change another set.
+// Refresh those records before handling input, keeping this tab's visible test.
+function syncOtherTabs(){
+  try{
+    const raw=localStorage.getItem(kStore);
+    if(!raw||raw===savedText)return false;
+    const data=JSON.parse(raw);
+    if(!data||typeof data!=='object')return false;
+    loadTests(data);
+    if(run)drafts.set(testKey(run),run);
+    if(last)last=reports.get(testKey(last))||last;
+    weak=new Set(validIds(data.weak));mastered=new Set(validIds(data.mastered));
+    savedText=raw;
+    return true;
+  }catch{return false}
+}
 function save(){
   try{
-    localStorage.setItem(kStore,JSON.stringify({
+    const raw=JSON.stringify({
       chinese,guided,weak:[...weak],mastered:[...mastered],current,run,last,
       drafts:[...drafts.values()].filter(r=>r!==run),
       reports:[...reports.values()].filter(r=>r!==last)
-    }));
+    });
+    localStorage.setItem(kStore,raw);
+    savedText=raw;
   }catch{}
 }
 function inScope(q,s){return s==='all'||(s==='normal'&&!q.issue)||(s==='flagged'&&!!q.issue)||(s==='weak'&&weak.has(q.n))||(s==='mastered'&&mastered.has(q.n))}
@@ -96,7 +131,7 @@ function sidebar(){
   return '<aside class="side '+(filterOpen?'open':'')+'" id="filters"><div class="sidebox"><div class="sidehead">'+L('复习范围','Collections')+'</div><div class="scopes">'+scopes+'</div></div><div class="grouphead">'+L('按专题复习','Study by topic')+(topic?'<button class="mini" data-action="topic" data-val="">'+L('清除','Clear')+'</button>':'')+'</div><div class="topics">'+topicRows+'</div></aside>';
 }
 const pad=n=>String(n).padStart(3,'0');
-function meta(q){return '<div class="meta"><span class="qnum">Q. '+pad(q.n)+'</span><span class="tag"><i class="dot" style="--dot:'+topics[q.topic][1]+'"></i>'+safe(topicLabel(q.topic))+'</span><span class="tag purple">'+(q.n<=265?L('单选','Single choice'):L('多选','Multiple choice'))+'</span>'+(q.issue?'<span class="tag warn">'+L('存疑题','Flagged wording')+'</span>':'')+'</div>'}
+function meta(q){return '<div class="meta"><span class="qnum">Q. '+pad(q.n)+'</span><span class="tag"><i class="dot" style="--dot:'+topics[q.topic][1]+'"></i>'+safe(topicLabel(q.topic))+'</span><span class="tag purple">'+(isMultiple(q.n)?L('多选','Multiple answers'):L('单选','Single answer'))+'</span>'+(q.issue?'<span class="tag warn">'+L('存疑题','Flagged wording')+'</span>':'')+'</div>'}
 function markPhrases(text,phrases){
   const ranges=phrases.map(word=>({start:text.indexOf(word),length:word.length}))
     .filter(r=>r.start>=0).sort((a,b)=>a.start-b.start||b.length-a.length);
@@ -179,24 +214,24 @@ function indexView(list){return '<div class="surface"><label class="searchbox">'
 function work(){
   const list=ensureCard(), name=page==='study'?L('关键词速记卡','Keyword recall cards'):L('题库搜索','Search the question bank');
   const sub=[label[scope](),topic?topicLabel(topic):null,list.length+' '+L('题','questions')].filter(Boolean).join(' · ');
-  return '<div class="layout" id="workspace"><button class="mobilefilter" data-action="filters" aria-expanded="'+filterOpen+'" aria-controls="filters">'+ic('filter')+L('筛选范围与专题','Collections & topics')+'</button>'+sidebar()+'<section class="content"><div class="viewhead"><div><h2>'+name+'</h2><p>'+safe(sub)+'</p></div>'+'<div class="setrow">'+((scope!=='all'||topic)&&list.length?'<button class="sel" data-action="testSelection">'+ic('bolt')+selectionLabel(list)+'</button>':'')+(page==='study'&&list.length>1?'<button class="sel" data-action="random">'+ic('refresh')+L('随机一题','Random card')+'</button>':'')+'</div></div>'+(page==='study'?study(list):indexView(list))+'</section></div>';
+  return '<div class="layout" id="workspace"><button class="mobilefilter" data-action="filters" aria-expanded="'+filterOpen+'" aria-controls="filters">'+ic('filter')+L('筛选范围与专题','Collections & topics')+'</button>'+sidebar()+'<section class="content"><div class="viewhead"><div><h2>'+name+'</h2><p>'+safe(sub)+'</p></div>'+'<div class="setrow">'+((scope!=='all'||topic)&&list.length?selectionControls(list):'')+(page==='study'&&list.length>1?'<button class="sel" data-action="random">'+ic('refresh')+L('随机一题','Random card')+'</button>':'')+'</div></div>'+(page==='study'?study(list):indexView(list))+'</section></div>';
 }
 function shuffle(a){const v=[...a];for(let i=v.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[v[i],v[j]]=[v[j],v[i]]}return v}
 function drawTest(pool=bank.filter(q=>!q.issue)){
   const size=Math.min(quickLimit,pool.length),take=[];
   const groups=shuffle(Object.keys(topics)).map(t=>shuffle(pool.filter(q=>q.topic===t))).filter(g=>g.length);
-  const multiTarget=Math.min(Math.round(size/5),pool.filter(q=>q.n>265).length);
+  const multiTarget=Math.min(Math.round(size/5),pool.filter(q=>isMultiple(q.n)).length);
   // Cover each topic before filling the remaining places. Prefer a mix of item types.
   let multi=0;
   while(take.length<size){
     for(const g of groups){
       if(!g.length||take.length===size)continue;
       const wantMulti=multi<multiTarget;
-      let at=g.findIndex(q=>(q.n>265)===wantMulti);
+      let at=g.findIndex(q=>isMultiple(q.n)===wantMulti);
       if(at<0)at=0;
       const [q]=g.splice(at,1);
       take.push(q.n);
-      if(q.n>265)multi++;
+      if(isMultiple(q.n))multi++;
     }
   }
   return shuffle(take);
@@ -210,73 +245,95 @@ const testTopic=t=>t==='Western blot'?'Western blot (WB)':t?topicLabel(t):L('全
 const lengthLabel=r=>r.kind==='full'?L('全测','Full test'):r.kind==='quick'?L('抽测','Quick test'):L('筛选练习','Custom set');
 function testTitle(r){
   const name=r.kind==='selection'?[r.topic?testTopic(r.topic):'',r.scope?label[r.scope]():L('筛选练习','Custom set')].filter(Boolean).join(' · '):testTopic(r.topic);
-  return [name,r.kind==='selection'?'':lengthLabel(r),r.retry?L('错题重练','Retry missed'):''].filter(Boolean).join(' · ');
+  return [name,r.type==='all'?'':typeLabel(r.type),r.kind==='selection'?'':lengthLabel(r),r.retry?L('错题重练','Retry missed'):''].filter(Boolean).join(' · ');
 }
 function selectionSpec(list){
-  if(scope==='normal'||(topic&&scope==='all'))return {kind:'quick',topic};
-  return {kind:'selection',topic,scope,poolIds:list.map(q=>q.n)};
+  if(scope==='normal'||(topic&&scope==='all'))return {kind:'quick',topic,type:testType};
+  return {kind:'selection',topic,scope,type:testType,poolIds:list.filter(q=>matchesType(q,testType)).map(q=>q.n)};
 }
-function selectionLabel(list){
+function selectionControls(list){
   const spec=selectionSpec(list),draft=drafts.get(testKey(spec));
-  if(draft)return L('继续检测','Resume')+' '+countDone(draft)+'/'+draft.ids.length;
-  const size=Math.min(quickLimit,spec.kind==='quick'?normalPool(topic).length:list.length);
-  return spec.kind==='quick'?L('抽测常规题','Quick test')+' · '+size:L('测这组题','Test this set');
+  const size=Math.min(quickLimit,spec.kind==='quick'?normalPool(topic,testType).length:spec.poolIds.length);
+  const caption=draft?L('继续检测','Resume')+' '+countDone(draft)+'/'+draft.ids.length:
+    size?(spec.kind==='quick'?L('抽测常规题','Quick test'):L('测这组题','Test this set'))+' · '+size:L('无对应题目','No matches');
+  const options=types.map(t=>'<option value="'+t+'"'+(testType===t?' selected':'')+'>'+typeOption(t)+'</option>').join('');
+  return '<div class="selection-controls"><label class="select-type"><select id="selection-type" aria-label="'+L('检测题型','Test question type')+'">'+options+'</select></label>'+
+    '<button class="sel" data-action="testSelection"'+(!size&&!draft?' disabled':'')+'>'+ic('bolt')+caption+'</button></div>';
 }
 function setTestView(view='hub',key='',replace=false){
   page='test';filterOpen=false;shareText='';
   run=view==='exam'?drafts.get(key)||null:null;
   last=view==='report'?reports.get(key)||null:null;
+  testType=run?.type||last?.type||testType;
   try{
-    const method=replace||(view==='hub'&&location.hash==='#test')?'replaceState':'pushState';
-    history[method]({view,key},'','#test');
+    const method=replace||(view==='hub'&&linkedType())?'replaceState':'pushState';
+    history[method]({view,key},'',testHash(testType));
   }catch{}
   save();render();window.scrollTo(0,0);
 }
 function restoreView(){
+  syncOtherTabs();
   const state=history.state;
-  page=location.hash==='#test'?'test':'study';
+  const filter=linkedType();
+  page=filter?'test':'study';
+  if(filter)testType=filter;
   run=page==='test'&&state?.view==='exam'?drafts.get(state.key)||null:null;
   last=page==='test'&&state?.view==='report'?reports.get(state.key)||null:null;
+  if(run&&run.type!==testType)run=null;
+  if(last&&last.type!==testType)last=null;
   shareText='';render();
 }
 function startSet(spec,redoIds=null){
-  const {topic='',kind,scope='',poolIds}=spec;
+  const {topic='',kind,scope='',poolIds,type='all'}=spec;
   const key=testKey(spec);
   if(!drafts.has(key)){
     let ids;
     if(redoIds)ids=shuffle(redoIds);
-    else if(kind==='full')ids=shuffle(poolFor(topic).map(q=>q.n));
-    else if(kind==='quick')ids=drawTest(normalPool(topic));
-    else ids=drawTest(validIds(poolIds||spec.ids).map(n=>byId.get(n)));
+    else if(kind==='full')ids=shuffle(poolFor(topic,type).map(q=>q.n));
+    else if(kind==='quick')ids=drawTest(normalPool(topic,type));
+    else ids=drawTest(validIds(poolIds||spec.ids).map(n=>byId.get(n)).filter(q=>matchesType(q,type)));
     if(!ids.length)return;
-    drafts.set(key,{topic,kind,scope,poolIds,ids,answers:{},pos:0,retry:!!spec.retry,round:spec.retry?spec.round:Date.now()});
+    drafts.set(key,{topic,kind,scope,type,poolIds,ids,answers:{},pos:0,retry:!!spec.retry,round:spec.retry?spec.round:Date.now()});
   }
   setTestView('exam',key);
 }
 function setButton(t,kind,count){
-  const spec={topic:t,kind},draft=drafts.get(testKey(spec));
+  const spec={topic:t,kind,type:testType},draft=drafts.get(testKey(spec));
   const title=kind==='quick'?L('抽测 '+count+' 题','Quick · '+count):L('全测 '+count+' 题','Full · '+count);
   const resume=kind==='quick'?L('继续抽测','Resume quick'):L('继续全测','Resume full');
   const progress=draft?countDone(draft)+'/'+draft.ids.length:'';
   const caption=draft?resume+'<span>'+progress+'</span>':title;
-  const accessible=testTopic(t)+' · '+title+(draft?' · '+resume+' '+progress:'');
+  const accessible=testTopic(t)+' · '+typeLabel(testType)+' · '+title+(draft?' · '+resume+' '+progress:'');
   return '<button class="set-start '+kind+(draft?' has-draft':'')+'" data-action="startSet" data-kind="'+kind+'" data-val="'+safe(t)+'" aria-label="'+safe(accessible)+'">'+caption+'</button>';
 }
 function historyLink(r){
   const key=testKey(r),name=(r.kind==='selection'?testTitle(r):lengthLabel(r)+(r.retry?L('错题',' · retry'):''));
   return '<button class="history-link" data-action="openReport" data-val="'+safe(key)+'">'+safe(name)+' '+scoreLabel(r)+' · '+L('看报告','Report')+'</button>';
 }
+function typePicker(){
+  const cells=types.map(t=>{
+    const count=poolFor('',t).length;
+    return '<button type="button" data-action="testType" data-val="'+t+'" aria-pressed="'+(t===testType)+'">'+typeOption(t)+'<span class="type-count">'+count+'</span></button>';
+  });
+  return '<div class="type-picker" role="group" aria-label="'+L('检测题型','Test question type')+'">'+cells.join('')+'</div>';
+}
 function topicCard(t,i){
-  const all=poolFor(t).length,standard=normalPool(t).length;
-  const title=t?testTopic(t):L('全部专题一起测','All topics together');
+  const pool=poolFor(t,testType),all=pool.length,standard=pool.filter(q=>!q.issue).length;
+  const suffix=testType==='all'?'':' · '+typeLabel(testType);
+  const title=t?testTopic(t):L('全部专题一起测','All topics together')+suffix;
   const head=t?'<span class="topic-index mono" style="--accent:'+topics[t][1]+'">'+String(i+1).padStart(2,'0')+'</span>':'<span class="mix-icon">'+ic('bolt')+'</span>';
-  const counts=(t?'':L(topicNames.length+' 个专题 · ',topicNames.length+' topics · '))+L(standard+' 道常规题 · '+(all-standard)+' 道存疑题',standard+' standard · '+(all-standard)+' flagged');
+  if(!all){
+    const message=testType==='multiple'?L('本专题没有多选题','No multi-select questions'):L('本专题没有单选题','No single-answer questions');
+    return '<article class="test-set no-type" data-topic="'+safe(t)+'"><div class="set-info"><h2>'+head+safe(title)+'</h2><p>'+message+'</p></div></article>';
+  }
+  const topicCount=t?0:new Set(pool.map(q=>q.topic)).size;
+  const counts=(t?'':L(topicCount+' 个专题 · ',topicCount+' topics · '))+L(standard+' 道常规题 · '+(all-standard)+' 道存疑题',standard+' standard · '+(all-standard)+' flagged');
   const results=[];
   for(const kind of ['quick','full']){
-    const original=reports.get(testKey({topic:t,kind}));
+    const original=reports.get(testKey({topic:t,kind,type:testType}));
     if(original)results.push(historyLink(original));
     for(const [retryKey,retry] of drafts){
-      if(!retry.retry||retry.kind!==kind||retry.topic!==t)continue;
+      if(!retry.retry||retry.type!==testType||retry.kind!==kind||retry.topic!==t)continue;
       const older=original&&original.round!==retry.round;
       const caption=older?L(' · 继续上轮错题 ',' · Earlier retry '):L(' · 继续错题 ',' · Resume retry ');
       results.push('<button class="history-link" data-action="resume" data-val="'+safe(retryKey)+'">'+lengthLabel(retry)+caption+countDone(retry)+'/'+retry.ids.length+'</button>');
@@ -289,16 +346,17 @@ function topicCard(t,i){
 }
 function testHub(){
   const other=[];
-  for(const [key,r] of drafts)if(r.kind==='selection'){
+  for(const [key,r] of drafts)if(r.kind==='selection'&&r.type===testType){
     other.push('<button class="history-link" data-action="resume" data-val="'+safe(key)+'">'+safe(testTitle(r))+' · '+L('继续 ','Resume ')+countDone(r)+'/'+r.ids.length+'</button>');
   }
-  for(const r of reports.values())if(r.kind==='selection')other.push(historyLink(r));
+  for(const r of reports.values())if(r.kind==='selection'&&r.type===testType)other.push(historyLink(r));
   return '<main id="workspace" class="wrap test-hub">'+
     '<div class="hub-intro"><div class="eyebrow">SELF-TEST</div><h1>'+L('按专题检测','Test by topic')+'</h1>'+
     '<p>'+L('抽测只出常规题，最多 20 题。全测包含标注的存疑题。两种检测都按平台答案计分。','Quick tests use up to 20 standard questions. Full tests include flagged questions. Both use the course answer key.')+'</p></div>'+
+    typePicker()+
     (other.length?'<details class="custom-sets"><summary>'+L('筛选练习与记录','Custom sets and results')+' · '+other.length+'</summary><div class="set-history">'+other.join('')+'</div></details>':'')+
     '<div class="test-grid">'+topicNames.map(topicCard).join('')+topicCard('',topicNames.length)+'</div>'+
-    '<p class="hub-note">'+ic('check')+L('每组单独保存进度，可以随时换专题，回来接着做。','Each set saves its progress separately. Switch topics and resume whenever you like.')+'</p></main>';
+    '<p class="hub-note">'+ic('check')+L('每种题型和专题都单独保存进度，可随时切换、继续作答。','Progress is saved separately for each question type and topic.')+'</p></main>';
 }
 function testHeading(r,caption){
   return '<div class="viewhead test-heading"><div><div class="eyebrow">'+caption+'</div><h1>'+safe(testTitle(r))+'</h1></div>'+
@@ -337,6 +395,17 @@ function report(){
     const pool=ids.filter(n=>byId.get(n).topic===t);
     return {t,count:pool.length,ok:pool.filter(n=>last.answers[n]===byId.get(n).key).length};
   }).filter(s=>s.count).sort((a,b)=>a.ok/a.count-b.ok/b.count);
+  const breakdown=['single','multiple'].map(type=>{
+    const questions=ids.filter(n=>matchesType(byId.get(n),type));
+    const ok=questions.filter(n=>last.answers[n]===byId.get(n).key).length;
+    return {type,ok,total:questions.length};
+  }).filter(s=>s.total);
+  const byType=breakdown.length<2?'':'<div class="result-types">'+breakdown.map(s=>
+    '<div><span>'+typeLabel(s.type)+'</span><b>'+s.ok+' / '+s.total+'</b><strong>'+percent(s.ok,s.total)+'</strong></div>'
+  ).join('')+'</div>';
+  const grading=breakdown.some(s=>s.type==='multiple')
+    ?L('按平台答案计分，多选题需要全部选对。','Scored with the course key. Multi-select answers must match exactly.')
+    :L('按平台答案计分，每题只选一项。','Scored with the course key. Choose one answer per question.');
   const summaries=miss.map(n=>{
     const q=byId.get(n);
     const caveat=q.issue?'<div class="issue"><h3>'+L('存疑题 · 题库口径','Flagged question · Course key')+'</h3><p>'+safe(q.enIssue)+(chinese?'</p><p>'+safe(q.issue):'')+'</p></div>':'';
@@ -349,7 +418,7 @@ function report(){
   const retrying=drafts.has(testKey({...last,retry:true}));
   return '<main id="workspace" class="wrap screen report">'+testHeading(last,'RECALL REPORT')+
     '<div class="surface"><div class="scorebox"><strong>'+percent(correct,ids.length)+'</strong><div><b>'+correct+' / '+ids.length+' '+L('题答对','correct')+'</b>'+
-    '<p>'+L('按平台答案计分，多选题需要全部选对。','Scored with the course key. Multiple-choice answers must match exactly.')+'</p></div></div>'+
+    '<p>'+grading+'</p></div></div>'+byType+
     '<div class="actions"><button class="primary" data-action="newtest">'+ic('bolt')+again+'</button>'+
     (miss.length?'<button class="plain" data-action="retry">'+ic('refresh')+(retrying?L('继续练错题','Resume retry'):L('只重练错题','Retry missed'))+'</button>':'')+
     '</div><h3 class="subheading">'+L('专题表现','By topic')+'</h3>'+
@@ -360,12 +429,12 @@ function report(){
 function render(){
   if(page!=='test'){
     run=null;last=null;
-    if(location.hash==='#test')try{history.replaceState(null,'',location.pathname+location.search)}catch{}
+    if(linkedType())try{history.replaceState(null,'',location.pathname+location.search)}catch{}
   }
   document.documentElement.lang=chinese?'zh-CN':'en';document.title=L('免疫速记 · 免疫学复习手册','Immuno Recall · Immunology study guide');
   app.innerHTML=header()+(page==='test'?testPage():'<main class="wrap">'+hero()+work()+'</main>')+'<footer class="footer"><div class="wrap footin"><b>IMMUNO RECALL</b><span>'+L('学习记录仅保存在本设备','Study progress is saved on this device')+'</span></div></footer>'+(shareText?'<div class="wrap surface"><label>'+L('复制网址即可分享','Copy this link to share')+' <input id="shareurl" readonly value="'+safe(shareText)+'"></label></div>':'');
 }
-function choose(prev,l,n){if(n<=265)return l;const set=new Set(prev);if(set.has(l))set.delete(l);else set.add(l);return [...set].sort().join('')}
+function choose(prev,l,n){if(!isMultiple(n))return l;const set=new Set(prev);if(set.has(l))set.delete(l);else set.add(l);return [...set].sort().join('')}
 function complete(){
   const missing=run.ids.findIndex(n=>!run.answers[n]);
   if(missing!==-1){
@@ -377,7 +446,7 @@ function complete(){
   if(run.retry){
     // Keep the most recent retry report separate from the original grade.
     for(const [previous,r] of reports){
-      if(r.retry&&r.kind===run.kind&&r.topic===run.topic&&r.scope===run.scope)reports.delete(previous);
+      if(r.retry&&r.kind===run.kind&&r.type===run.type&&r.topic===run.topic&&r.scope===run.scope)reports.delete(previous);
     }
   }
   drafts.delete(key);reports.set(key,run);
@@ -385,10 +454,15 @@ function complete(){
   setTestView('report',key,true);
 }
 async function share(){
-  const url=new URL(location.href);url.search='';url.hash=page==='test'?'test':'';if(!/^https?:$/.test(url.protocol))return notice(L('把这份 HTML 文件作为附件转发，对方用浏览器打开即可。','Send this HTML file as an attachment. The recipient can open it in a browser.'));
+  const url=new URL(location.href);url.search='';url.hash=page==='test'?testHash(testType):'';if(!/^https?:$/.test(url.protocol))return notice(L('把这份 HTML 文件作为附件转发，对方用浏览器打开即可。','Send this HTML file as an attachment. The recipient can open it in a browser.'));
   try{await navigator.clipboard.writeText(url.href);notice(L('复习网址已复制','Study link copied'))}catch{shareText=url.href;render();const input=document.getElementById('shareurl');input.focus();input.select()}
 }
 app.addEventListener('input',e=>{if(e.target.id==='search'){query=e.target.value;listPage=0;document.getElementById('matches').innerHTML=rowResults(filtered())}});
+app.addEventListener('change',e=>{
+  if(e.target.id!=='selection-type'||!types.includes(e.target.value))return;
+  testType=e.target.value;render();
+  document.getElementById('selection-type')?.focus({preventScroll:true});
+});
 // A closed sheet does not need 320 extra buttons on every answer.
 app.addEventListener('toggle',e=>{
   const sheet=e.target;
@@ -400,6 +474,7 @@ app.addEventListener('toggle',e=>{
 },true);
 app.addEventListener('click',e=>{
   const b=e.target.closest('button[data-action]');if(!b||b.disabled)return;
+  syncOtherTabs();
   const a=b.dataset.action,v=b.dataset.val,n=Number(b.dataset.n),list=filtered();
   if(a==='share'){share();return}
   if(a==='studyMode'){guided=v==='guide';resetCard();save();render();return}
@@ -407,7 +482,13 @@ app.addEventListener('click',e=>{
   if(a==='home'){page='study';filterOpen=false;render();window.scrollTo(0,0);return}
   if(a==='testHub'||a==='testLaunch'||(a==='nav'&&b.dataset.to==='test')){setTestView();return}
   if(a==='nav'){page=b.dataset.to;filterOpen=false;render();if(page==='bank')focusArea();else window.scrollTo(0,0);return}
-  if(a==='startSet'){startSet({topic:v,kind:b.dataset.kind});return}
+  if(a==='testType'){
+    if(!types.includes(v)||v===testType)return;
+    testType=v;setTestView('hub','',true);
+    app.querySelector('[data-action="testType"][aria-pressed="true"]')?.focus({preventScroll:true});
+    return;
+  }
+  if(a==='startSet'){startSet({topic:v,kind:b.dataset.kind,type:testType});return}
   if(a==='testSelection'){startSet(selectionSpec(list));return}
   if(a==='resume'){setTestView('exam',v);return}
   if(a==='openReport'){setTestView('report',v);return}
@@ -437,4 +518,7 @@ app.addEventListener('click',e=>{
   if(a==='listnext'||a==='listprev'){listPage+=a==='listnext'?1:-1;render();focusArea()}
 });
 window.addEventListener('popstate',restoreView);
+window.addEventListener('storage',e=>{
+  if(e.key===kStore&&syncOtherTabs()&&page==='test'&&!run&&!last)render();
+});
 restoreView();
